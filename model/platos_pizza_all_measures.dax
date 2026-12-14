@@ -1,0 +1,339 @@
+/* ==========================================================
+   PLATO'S PIZZA 2015 - ALL DAX MEASURES
+   Tables:   Fact_Sales, Dim_Date, Dim_Time, Dim_Pizza
+   Layout:   one table named _Measures, grouped with Display folders
+             (names in [brackets] below).
+   Checks:   every value shown on the dashboard was recalculated in SQL
+             and pandas; see docs/validation_table.md.
+   ========================================================== */
+
+
+/* ----------------------------------------------------------
+   0. SETUP NOTES (not DAX)
+   - pizza_types.csv is Windows-1252 encoded: in Power Query set
+     File Origin = 1252: Western European (Windows).
+   - Fact_Sales[time] (with seconds) can be hidden or removed; the
+     model only needs Fact_Sales[time_minute].
+   - Mark Dim_Date as the date table on Dim_Date[Date].
+   ---------------------------------------------------------- */
+
+
+/* ----------------------------------------------------------
+   1. HOLIDAYS LOOKUP (New table)
+   Single place to maintain holidays. If DATATABLE rejects the ISO
+   date strings in your locale, build it in Power Query instead.
+   ---------------------------------------------------------- */
+Holidays =
+DATATABLE (
+    "Date", DATETIME,
+    "Holiday Name", STRING,
+    "Holiday Type", STRING,
+    {
+        { "2015-01-01", "New Year's Day", "Federal" },
+        { "2015-01-19", "MLK Jr. Day", "Federal" },
+        { "2015-02-14", "Valentine's Day", "Observance" },
+        { "2015-02-16", "Presidents' Day", "Federal" },
+        { "2015-05-10", "Mother's Day", "Observance" },
+        { "2015-05-25", "Memorial Day", "Federal" },
+        { "2015-06-21", "Father's Day", "Observance" },
+        { "2015-07-04", "Independence Day", "Federal" },
+        { "2015-09-07", "Labor Day", "Federal" },
+        { "2015-10-12", "Columbus Day", "Federal" },
+        { "2015-10-31", "Halloween", "Observance" },
+        { "2015-11-11", "Veterans Day", "Federal" },
+        { "2015-11-26", "Thanksgiving", "Federal" },
+        { "2015-12-25", "Christmas Day", "Federal" }
+    }
+)
+
+
+/* ----------------------------------------------------------
+   2. DIM_DATE CALCULATED COLUMNS
+   ---------------------------------------------------------- */
+Holiday Name =
+LOOKUPVALUE ( Holidays[Holiday Name], Holidays[Date], Dim_Date[Date], "Regular Day" )
+
+Holiday Type =
+LOOKUPVALUE ( Holidays[Holiday Type], Holidays[Date], Dim_Date[Date], "None" )
+
+Is Holiday =
+Dim_Date[Holiday Name] <> "Regular Day"
+
+-- TRUE when the store recorded at least one sale that day.
+-- Product filters do not reach Dim_Date, so this stays store-level.
+Is Operating Day =
+CALCULATE ( COUNTROWS ( Fact_Sales ) ) > 0
+
+
+/* ----------------------------------------------------------
+   3. WHAT-IF PARAMETER TABLES (capacity scenarios)
+   ---------------------------------------------------------- */
+-- A table made with GENERATESERIES names its
+-- column [Value]. Use the dialog:
+--   Home > New parameter > Numeric range, tick "Add slicer to this page".
+--   Seats per Table: Whole number, min 2, max 8, increment 1, default 4
+--   Table Count:     Whole number, min 5, max 40, increment 1, default 15
+-- The dialog creates the tables 'Seats per Table' and 'Table Count' AND the
+-- measures [Seats per Table Value] and [Table Count Value] used in section 9.
+
+
+
+/* ----------------------------------------------------------
+   4. CORE VOLUME AND REVENUE  [Display folder: Core]
+   ---------------------------------------------------------- */
+Total Revenue =
+SUMX ( Fact_Sales, Fact_Sales[quantity] * RELATED ( Dim_Pizza[price] ) )
+
+Total Orders =
+DISTINCTCOUNT ( Fact_Sales[order_id] )
+
+Total Pizzas Sold =
+SUM ( Fact_Sales[quantity] )
+
+Total Line Items =
+COUNTROWS ( Fact_Sales )
+
+Average Order Value =
+DIVIDE ( [Total Revenue], [Total Orders] )
+
+Avg Pizzas per Order =
+DIVIDE ( [Total Pizzas Sold], [Total Orders] )
+
+Avg Unit Price =
+DIVIDE ( [Total Revenue], [Total Pizzas Sold] )
+
+-- Share of the current slicer selection (pizza-level view).
+% of Total Revenue =
+DIVIDE ( [Total Revenue], CALCULATE ( [Total Revenue], ALLSELECTED ( Dim_Pizza ) ) )
+
+
+/* ----------------------------------------------------------
+   5. OPERATING DAYS, DAILY AVERAGES, PEAKS  [Display folder: Time]
+   ---------------------------------------------------------- */
+Operating Days =
+CALCULATE ( COUNTROWS ( Dim_Date ), Dim_Date[Is Operating Day] = TRUE () )
+
+Closed Days =
+COUNTROWS ( Dim_Date ) - [Operating Days]
+
+Orders per Operating Day =
+DIVIDE ( [Total Orders], [Operating Days] )
+
+Revenue per Operating Day =
+DIVIDE ( [Total Revenue], [Operating Days] )
+
+Pizzas per Operating Day =
+DIVIDE ( [Total Pizzas Sold], [Operating Days] )
+
+-- Compare complete months only; use per-operating-day measures for fairness.
+MoM Revenue Change % =
+VAR CurrentRev = [Total Revenue]
+VAR PrevRev = CALCULATE ( [Total Revenue], PREVIOUSMONTH ( Dim_Date[Date] ) )
+RETURN
+    DIVIDE ( CurrentRev - PrevRev, PrevRev )
+
+Peak Day Orders =
+MAXX ( VALUES ( Dim_Date[Date] ), [Total Orders] )
+
+Peak Day =
+VAR TopOrders = [Peak Day Orders]
+RETURN
+    MAXX (
+        FILTER ( VALUES ( Dim_Date[Date] ), [Total Orders] = TopOrders ),
+        Dim_Date[Date]
+    )
+
+Peak Day Label =
+FORMAT ( [Peak Day], "mmm d" ) & " · " & FORMAT ( [Peak Day Orders], "#,0" ) & " orders"
+
+Days Over 100 Orders =
+COUNTROWS ( FILTER ( VALUES ( Dim_Date[Date] ), [Total Orders] > 100 ) )
+
+
+/* ----------------------------------------------------------
+   6. HOURS AND DAYPARTS  [Display folder: Hours]
+   Align Dim_Time[Daypart] in Power Query with these bands:
+     Before 11 AM  hours 0-10   | Lunch      hours 11-13
+     Afternoon     hours 14-16  | Dinner     hours 17-20
+     Late night    hours 21-23
+   ---------------------------------------------------------- */
+Active Date-Hour Slots =
+COUNTROWS ( SUMMARIZE ( Fact_Sales, Dim_Date[Date], Dim_Time[Hour] ) )
+
+Avg Pizzas per Operating Hour =
+DIVIDE ( [Total Pizzas Sold], [Active Date-Hour Slots] )
+
+Max Pizzas in Single Hour =
+MAXX (
+    SUMMARIZE ( Fact_Sales, Dim_Date[Date], Dim_Time[Hour] ),
+    [Total Pizzas Sold]
+)
+
+-- Hours 12, 13, 17, 18 are the four busiest hours by order count in 2015.
+Peak Hours Share % =
+DIVIDE (
+    CALCULATE ( [Total Pizzas Sold], Dim_Time[Hour] IN { 12, 13, 17, 18 } ),
+    [Total Pizzas Sold]
+)
+
+Revenue Before 11 AM =
+CALCULATE ( [Total Revenue], Dim_Time[Hour] < 11 )
+
+Revenue From 10 PM =
+CALCULATE ( [Total Revenue], Dim_Time[Hour] >= 22 )
+
+Revenue Outside Core Hours =
+[Revenue Before 11 AM] + [Revenue From 10 PM]
+
+
+/* ----------------------------------------------------------
+   7. SIZE MIX  [Display folder: Menu]
+   ---------------------------------------------------------- */
+XL-XXL Revenue Share % =
+DIVIDE (
+    CALCULATE ( [Total Revenue], Dim_Pizza[size] IN { "XL", "XXL" } ),
+    [Total Revenue]
+)
+
+Greek XL-XXL Revenue Share % =
+CALCULATE ( [XL-XXL Revenue Share %], Dim_Pizza[name] = "Greek" )
+
+-- Rank of each pizza type by small-size units; blank for types with no S sales.
+Small Pizza Rank =
+VAR SmallSold = CALCULATE ( [Total Pizzas Sold], Dim_Pizza[size] = "S" )
+RETURN
+    IF (
+        NOT ISBLANK ( SmallSold ),
+        RANKX (
+            ALL ( Dim_Pizza[name] ),
+            CALCULATE ( [Total Pizzas Sold], Dim_Pizza[size] = "S" ),
+            ,
+            DESC,
+            DENSE
+        )
+    )
+
+
+/* ----------------------------------------------------------
+   8. MENU ENGINEERING  [Display folder: Menu]
+   Popularity (orders) vs price. No cost data, so price stands in
+   for margin: state that limitation wherever this is shown.
+   ---------------------------------------------------------- */
+Menu Quadrant =
+VAR AvgOrders = AVERAGEX ( ALLSELECTED ( Dim_Pizza[name] ), [Total Orders] )
+VAR AvgPrice  = AVERAGEX ( ALLSELECTED ( Dim_Pizza[name] ), [Avg Unit Price] )
+VAR Orders    = [Total Orders]
+VAR Price     = [Avg Unit Price]
+RETURN
+    SWITCH (
+        TRUE (),
+        Orders >= AvgOrders && Price >= AvgPrice, "Star",
+        Orders >= AvgOrders && Price <  AvgPrice, "Plowhorse",
+        Orders <  AvgOrders && Price >= AvgPrice, "Puzzle",
+        "Dog"
+    )
+
+
+/* ----------------------------------------------------------
+   9. SEATING CAPACITY WHAT-IF  [Display folder: Capacity]
+   Scenario, not a measured fact. 1 pizza = 1 diner; pizza filters
+   are ignored because tables are shared by the whole room.
+   Use with Date and Hour in context, or inside slot iterators.
+   ---------------------------------------------------------- */
+-- Assumption A: every order sits at its own table(s).
+Tables Needed (one table per order) =
+CALCULATE (
+    SUMX (
+        VALUES ( Fact_Sales[order_id] ),
+        ROUNDUP ( CALCULATE ( SUM ( Fact_Sales[quantity] ) ) / [Seats per Table Value], 0 )
+    ),
+    ALL ( Dim_Pizza )
+)
+
+-- Assumption B: parties can share tables; only total diners matter.
+Tables Needed (shared tables) =
+ROUNDUP (
+    CALCULATE ( SUM ( Fact_Sales[quantity] ), ALL ( Dim_Pizza ) ) / [Seats per Table Value],
+    0
+)
+
+Over-Capacity Hours (one table per order) =
+VAR Slots =
+    CALCULATETABLE (
+        SUMMARIZE ( Fact_Sales, Dim_Date[Date], Dim_Time[Hour] ),
+        ALL ( Dim_Pizza )
+    )
+RETURN
+    COUNTROWS (
+        FILTER ( Slots, [Tables Needed (one table per order)] > [Table Count Value] )
+    )
+
+Over-Capacity Hours (shared tables) =
+VAR Slots =
+    CALCULATETABLE (
+        SUMMARIZE ( Fact_Sales, Dim_Date[Date], Dim_Time[Hour] ),
+        ALL ( Dim_Pizza )
+    )
+RETURN
+    COUNTROWS (
+        FILTER ( Slots, [Tables Needed (shared tables)] > [Table Count Value] )
+    )
+
+
+/* ----------------------------------------------------------
+   10. HOLIDAY PERFORMANCE  [Display folder: Holidays]
+   ---------------------------------------------------------- */
+Holiday Avg Daily Orders =
+CALCULATE ( [Orders per Operating Day], Dim_Date[Is Holiday] = TRUE () )
+
+Non-Holiday Avg Daily Orders =
+CALCULATE ( [Orders per Operating Day], Dim_Date[Is Holiday] = FALSE () )
+
+Holiday Lift % =
+DIVIDE ( [Holiday Avg Daily Orders], [Non-Holiday Avg Daily Orders] ) - 1
+
+
+/* ----------------------------------------------------------
+   11. EXPECTED VALUES (no slicers selected)
+   Checked in Python against the four CSVs.
+   Total Revenue                         817,860.05
+   Total Orders                          21,350
+   Total Pizzas Sold                     49,574
+   Total Line Items                      48,620
+   Average Order Value                   38.31
+   Avg Pizzas per Order                  2.32
+   Operating Days / Closed Days          358 / 7
+   Orders per Operating Day              59.64
+   Peak Day                              Nov 27, 2015 · 115 orders
+   Revenue Before 11 AM                  386.65
+   Revenue From 10 PM                    23,936.50
+   Greek XL-XXL Revenue Share %          53.0%
+   Over-Capacity Hours (one table/order) 26  (4 seats, 15 tables)
+   Over-Capacity Hours (shared tables)   1   (4 seats, 15 tables)
+   Holiday Avg Daily Orders              65.67 (12 open holidays)
+   Non-Holiday Avg Daily Orders          59.43
+   Holiday Lift %                        about +10.5%
+   Avg of Total Orders per pizza type    1,478.6   (Menu Quadrant benchmark)
+   Avg of Avg Unit Price per pizza type  16.73     (Menu Quadrant benchmark)
+   Monthly Average Order Value           Nov 39.28 (highest) | Aug 37.09 (lowest)
+   Orders per Operating Day by weekday:
+     Fri 70.8 | Thu 62.3 | Sat 60.7 | Mon 58.2 | Wed 58.2 | Tue 57.2 | Sun 50.5
+   ---------------------------------------------------------- */
+
+
+/* ----------------------------------------------------------
+   12. HOLIDAYS PAGE: WEEKDAY-ADJUSTED EFFECT  [Display folder: Holidays]
+   Weekday-adjusted holiday effect: compares a holiday with the average
+   open day of the same weekday, so a Monday holiday is not compared with
+   a busy Friday. Use with Dim_Date[Date] or Holiday Name in the rows.
+   ---------------------------------------------------------- */
+Weekday Avg Daily Orders =
+VAR Dow = VALUES ( Dim_Date[Day of Week Number] )
+RETURN
+    CALCULATE ( [Orders per Operating Day], ALL ( Dim_Date ), Dow )
+
+-- Closed days (no orders) stay blank. Without the IF, BLANK() - 1 returns -100%.
+Holiday vs Weekday Avg % =
+VAR Orders = [Total Orders]
+RETURN
+    IF ( NOT ISBLANK ( Orders ), DIVIDE ( Orders, [Weekday Avg Daily Orders] ) - 1 )

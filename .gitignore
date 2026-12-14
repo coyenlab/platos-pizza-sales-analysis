@@ -1,0 +1,7 @@
+data/pizza.db
+__pycache__/
+.ipynb_checkpoints/
+tools/
+src/
+run_all.sh
+temp/
